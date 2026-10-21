@@ -64,6 +64,9 @@ HUMAN_SOURCE = {
 }
 # Flip a sign here if a joint moves the wrong way (spread direction differs by hand).
 SIGN = {name: 1 for name in ARTUS_JOINTS}
+# HaptX finger adduction is mirrored relative to ARTUS spread (verified on a right G1 glove
+# driving a right ARTUS Lite: index toward middle moved the robot index outward).
+SIGN.update({f"{f}_spread": -1 for f in ("index", "middle", "ring", "pinky")})
 
 CALIB_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "haptx_calibration.json")
 
