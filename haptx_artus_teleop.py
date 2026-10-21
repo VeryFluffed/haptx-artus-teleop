@@ -28,6 +28,7 @@ import functools
 import json
 import math
 import os
+import signal
 import sys
 import time
 
@@ -48,12 +49,15 @@ ARTUS_MAX = [40, 90, 90, 90] + [17, 90, 90] * 4
 
 # Which human joint drives each ARTUS joint. Human keys are what read() returns.
 #   fingers: <finger>_spread (MCP abduction), <finger>_mcp, <finger>_pip, <finger>_dip
-#   thumb:   thumb_cmc_spread, thumb_cmc_flex, thumb_mcp, thumb_ip
+#   thumb:   HaptX's solver gives no thumb angles, so the sender sends raw Euler angles of each
+#            thumb joint (thumb_j<1-3>_<x|y|z>). Axes picked from a guided pose recording:
+#            j1_z 45 tucked -> 5 out wide, j1_x 111 out -> 130 tucked, j2_y 0 -> 63 tucked,
+#            j3_y -30 open -> 79 fist.
 HUMAN_SOURCE = {
-    "thumb_spread": "thumb_cmc_spread",
-    "thumb_flex":   "thumb_cmc_flex",
-    "thumb_d2":     "thumb_mcp",
-    "thumb_d1":     "thumb_ip",
+    "thumb_spread": "thumb_j1_z",
+    "thumb_flex":   "thumb_j1_x",
+    "thumb_d2":     "thumb_j2_y",
+    "thumb_d1":     "thumb_j3_y",
     **{f"{f}_spread": f"{f}_spread" for f in ("index", "middle", "ring", "pinky")},
     **{f"{f}_flex":   f"{f}_mcp"    for f in ("index", "middle", "ring", "pinky")},
     **{f"{f}_d2":     f"{f}_pip"    for f in ("index", "middle", "ring", "pinky")},
@@ -74,7 +78,7 @@ class HaptXSource:
     or test_sender.py) connects to 127.0.0.1:<port> and sends one JSON object
     per line, angles in degrees, e.g.
       {"index_spread": 3.1, "index_mcp": 42.0, "index_pip": 55.2, "index_dip": 30.0,
-       ..., "thumb_cmc_spread": 10, "thumb_cmc_flex": 20, "thumb_mcp": 15, "thumb_ip": 25}
+       ..., "thumb_j1_z": 10, "thumb_j1_x": 20, "thumb_j2_y": 15, "thumb_j3_y": 25}
     read() returns the newest complete message, or None if nothing new arrived.
     """
 
@@ -84,8 +88,14 @@ class HaptXSource:
         self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.server.bind(("127.0.0.1", port))
         self.server.listen(1)
-        print(f"Waiting for the glove sender on 127.0.0.1:{port} ...")
-        self.conn, _ = self.server.accept()
+        print(f"Waiting for the glove sender on 127.0.0.1:{port} ... (Ctrl+C to quit)")
+        self.server.settimeout(0.5)  # a blocking accept() ignores Ctrl+C on Windows
+        while True:
+            try:
+                self.conn, _ = self.server.accept()
+                break
+            except socket.timeout:
+                continue
         self.conn.setblocking(False)
         self.buf = b""
         print("Glove sender connected.")
@@ -114,16 +124,26 @@ class FakeSource:
         pose = {}
         for f in ("index", "middle", "ring", "pinky"):
             pose.update({f"{f}_spread": 0.0, f"{f}_mcp": 80 * s, f"{f}_pip": 90 * s, f"{f}_dip": 60 * s})
-        pose.update({"thumb_cmc_spread": 20 * s, "thumb_cmc_flex": 50 * s, "thumb_mcp": 50 * s, "thumb_ip": 60 * s})
+        pose.update({"thumb_j1_z": 20 * s, "thumb_j1_x": 50 * s, "thumb_j2_y": 50 * s, "thumb_j3_y": 60 * s})
         return pose
 
 
 # ---------------------------------------------------------------------------
 # 2. MAP
 # ---------------------------------------------------------------------------
+def beep(freq, ms):
+    """Audible cue for the operator, who is wearing the glove and may not see the screen."""
+    try:
+        import winsound
+        winsound.Beep(freq, ms)
+    except (ImportError, RuntimeError):
+        print("\a", end="", flush=True)
+
+
 def calibrate(source, seconds=12):
     """Record the operator's range of motion: open hand, fist, spread, thumb circles."""
     print(f"Calibrating for {seconds}s: open flat, make a fist, spread wide, sweep the thumb.")
+    beep(1000, 400)  # start
     lo, hi = {}, {}
     end = time.time() + seconds
     while time.time() < end:
@@ -133,6 +153,7 @@ def calibrate(source, seconds=12):
                 lo[k] = min(lo.get(k, v), v)
                 hi[k] = max(hi.get(k, v), v)
         time.sleep(0.01)
+    beep(1500, 700)  # done
     calib = {k: [lo[k], hi[k]] for k in lo}
     with open(CALIB_FILE, "w") as fh:
         json.dump(calib, fh, indent=2)
@@ -213,6 +234,9 @@ class HandV2:
                                 communication_channel_identifier=args.port,
                                 communication_frequency=args.rate,
                                 baudrate=args.baud or 250000)
+        # ArtusAPI_V2 installs a Ctrl+C handler that sleeps the hand immediately, before
+        # shutdown() can open it. Restore normal Ctrl+C so main()'s finally block runs first.
+        signal.signal(signal.SIGINT, signal.default_int_handler)
         self.hand.wake_up(control_type=3)  # position control -- the Manus example skips this
         robot = self.hand._robot_handler.robot
         self.vel = robot.default_velocity
@@ -246,6 +270,8 @@ def main():
     ap.add_argument("--fake", action="store_true", help="use a fake glove for testing")
     ap.add_argument("--glove-port", type=int, default=65433, help="local TCP port the glove sender connects to")
     ap.add_argument("--calibrate", action="store_true")
+    ap.add_argument("--duration", type=float, default=None,
+                    help="stop cleanly (open hand, sleep) after this many seconds of streaming")
     args = ap.parse_args()
 
     source = FakeSource() if args.fake else HaptXSource(args.glove_port)
@@ -261,8 +287,11 @@ def main():
     period = 1.0 / args.rate
     pose = {}  # last known value of every human joint; the sender may skip a finger for a frame
     print("Streaming. Ctrl+C to stop.")
+    beep(1200, 150)  # two short beeps: the robot hand now follows the glove
+    beep(1200, 150)
+    end = time.time() + args.duration if args.duration else float("inf")
     try:
-        while True:
+        while time.time() < end:
             t0 = time.time()
             new = source.read()
             if new:
@@ -275,6 +304,7 @@ def main():
         pass
     finally:
         print("Opening hand and sleeping...")
+        beep(500, 700)  # long low beep: session over, hand opening
         hand.shutdown()
 
 

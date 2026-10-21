@@ -13,6 +13,34 @@ HaptX G1 glove ──USB/Airpack──▶ haptx_sender.exe ──JSON lines, TCP
 | [`haptx_artus_teleop.py`](haptx_artus_teleop.py) | Receives the angles, records the operator's range of motion, maps it onto the 16 ARTUS Lite joints, smooths, and streams position targets. |
 | [`test_sender.py`](test_sender.py) | Fake glove that sends a slow open/close motion, for testing without a glove. |
 
+## Daily use
+
+Before each session:
+- The HaptX Dashboard is open. Use **Device → No Simulation** if the Airpack is healthy, or **Simulate Airpack** if it isn't (finger tracking still works). The **Gloves** icon must be yellow or green.
+- The ARTUS hand has been power-cycled **with its fingers open**, and its LED is green.
+
+Terminal A (robot hand):
+```powershell
+& "<path>\.venv_artus_v1\Scripts\Activate.ps1"
+cd <path>\Sarcomere_Dynamics_Resources\examples\Teleoperation\HaptXGloveControl
+python haptx_artus_teleop.py              # add --calibrate for a new operator
+```
+Terminal B (glove):
+```powershell
+cd <path>\Sarcomere_Dynamics_Resources\examples\Teleoperation\HaptXGloveControl
+.\haptx_sender\build\Release\haptx_sender.exe --hand right
+```
+
+Audio cues (the operator is wearing the glove):
+
+| Sound | Meaning |
+|---|---|
+| 1 beep … high beep | 12 s calibration: open flat, fist, spread wide, thumb tucked, thumb out in an "L" |
+| 2 short beeps | The robot hand now follows the glove |
+| Long low beep | Stopping: the hand opens and goes to sleep |
+
+Press **Ctrl+C in Terminal A** to stop at any time. The hand opens, then sleeps. `--duration N` stops automatically after N seconds instead.
+
 ## Getting the code
 
 This folder is its own repo, and it lives inside a clone of Sarcomere's [Sarcomere_Dynamics_Resources](https://github.com/Sarcomere-Dynamics/Sarcomere_Dynamics_Resources). The `--api v2` path loads the Artus API from that clone.
@@ -90,13 +118,14 @@ Stop with **Ctrl+C** in terminal A. The hand opens and goes to sleep.
 | `--rate` | `30` | Command rate to the hand in Hz |
 | `--glove-port` | `65433` | TCP port the sender connects to |
 | `--calibrate` | off | Re-record the operator's range of motion |
+| `--duration` | none | Stop cleanly after this many seconds (default: run until Ctrl+C) |
 | `--fake` | off | Built-in fake glove, no socket |
 
 ## Joint mapping
 
 | ARTUS Lite joint | Human joint (sender key) |
 |---|---|
-| `thumb_spread` / `thumb_flex` / `thumb_d2` / `thumb_d1` | `thumb_cmc_spread` / `thumb_cmc_flex` / `thumb_mcp` / `thumb_ip` |
+| `thumb_spread` / `thumb_flex` / `thumb_d2` / `thumb_d1` | `thumb_j1_z` / `thumb_j1_x` / `thumb_j2_y` / `thumb_j3_y` (raw thumb joint Euler angles; HaptX gives no thumb angles) |
 | `<finger>_spread` | `<finger>_spread` (MCP adduction) |
 | `<finger>_flex` | `<finger>_mcp` |
 | `<finger>_d2` | `<finger>_pip` |

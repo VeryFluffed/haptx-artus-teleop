@@ -22,8 +22,8 @@ try:
         pose = {}
         for f in ("index", "middle", "ring", "pinky"):
             pose.update({f"{f}_spread": 0.0, f"{f}_mcp": 80 * s, f"{f}_pip": 90 * s, f"{f}_dip": 60 * s})
-        pose.update({"thumb_cmc_spread": 20 * s, "thumb_cmc_flex": 50 * s,
-                     "thumb_mcp": 50 * s, "thumb_ip": 60 * s})
+        pose.update({"thumb_j1_z": 20 * s, "thumb_j1_x": 50 * s,
+                     "thumb_j2_y": 50 * s, "thumb_j3_y": 60 * s})
         sock.sendall((json.dumps(pose) + "\n").encode())
         time.sleep(0.02)  # ~50 Hz
 except KeyboardInterrupt:

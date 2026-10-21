@@ -31,6 +31,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -157,6 +158,7 @@ bool appendFinger(std::ostringstream& json, Finger finger, const FingerAngleFram
 }  // namespace
 
 int main(int argc, char** argv) {
+  setvbuf(stdout, nullptr, _IONBF, 0);  // Show progress immediately, even when piped to a file.
   const Args args = parseArgs(argc, argv);
   SetConsoleCtrlHandler(onConsoleCtrl, TRUE);
   Logging::registerOutput("debug", std::make_shared<Logging::StdErrLogWriter>());
@@ -207,10 +209,25 @@ int main(int argc, char** argv) {
   auto last_print = next_tick;
   std::unordered_map<Finger, FingerAngleHint> hints;  // Solver history, carried between frames.
   int invalid_streak = 0;
+  // Why frames were dropped in the last second; reported if nothing was sent in that second.
+  std::map<std::string, int> drops;
+  int sent_this_second = 0;
+  auto last_report = std::chrono::steady_clock::now();
 
   while (g_running && sock != INVALID_SOCKET) {
     next_tick += std::chrono::duration_cast<std::chrono::steady_clock::duration>(period);
     std::this_thread::sleep_until(next_tick);
+
+    if (const auto now = std::chrono::steady_clock::now(); now - last_report > std::chrono::seconds(1)) {
+      if (sent_this_second == 0 && !drops.empty()) {
+        printf("No frames sent in the last second. Dropped:");
+        for (const auto& d : drops) printf(" %s x%d;", d.first.c_str(), d.second);
+        printf("\n");
+      }
+      drops.clear();
+      sent_this_second = 0;
+      last_report = now;
+    }
 
     auto update_ret = mocap_system->update();
     if (!update_ret) {
@@ -222,17 +239,20 @@ int main(int argc, char** argv) {
           printf("Lost connection to the glove.\n");
           break;
         }
+        ++drops["update() " + toString(err)];
         continue;
       }
     }
 
     MocapFrame mocap_frame;
-    if (!mocap_system->addToMocapFrame(&mocap_frame)) {
+    if (auto ret = mocap_system->addToMocapFrame(&mocap_frame); !ret) {
+      ++drops["addToMocapFrame() " + toString(ret.error())];
       continue;
     }
     mocap_frame.hints = hints;
     AnimFrame anim_frame;
     if (!AlternateHandIk::addToAnimFrame(glove, ik_config, mocap_frame, profile, &anim_frame)) {
+      ++drops["hand IK (" + std::to_string(mocap_frame.transforms.size()) + " mocap transforms)"];
       if (++invalid_streak == static_cast<int>(args.rate_hz)) {
         printf("Hand IK has failed for 1 s. Check glove fit and the HaptX Dashboard.\n");
       }
@@ -252,9 +272,33 @@ int main(int argc, char** argv) {
         appendFinger(json, static_cast<Finger>(f), it->second, &first);
       }
     }
+    // The natural-angle solver doesn't report the thumb, so also send its raw joint rotations
+    // (Euler x/y/z in degrees, joint 1 relative to HaptX's resting thumb orientation). The
+    // Python side picks the axes that track thumb flexion and spread.
+    if (anim_frame.angles.find(F_THUMB) == anim_frame.angles.end()) {
+      for (int fj = 0; fj < FJ_LAST; ++fj) {
+        auto it = anim_frame.l_orientations.find(
+            getBodyPartJoint(glove->handedness, F_THUMB, static_cast<FingerJoint>(fj)));
+        if (it == anim_frame.l_orientations.end()) {
+          continue;
+        }
+        Quaternion q = it->second;
+        if (fj == FJ_JOINT1) {
+          q = JOINT1_ORIENT_CONVENTIONS[glove->handedness][F_THUMB].getInverse() * q;
+        }
+        const Vector3D e = q.toEuler();
+        const char axes[3] = {'x', 'y', 'z'};
+        for (int a = 0; a < 3; ++a) {
+          json << (first ? "" : ", ") << "\"thumb_j" << (fj + 1) << '_' << axes[a]
+               << "\": " << e[a] * RAD_TO_DEG;
+          first = false;
+        }
+      }
+    }
     json << "}\n";
     if (first) {
-      continue;  // No valid fingers this frame.
+      ++drops["no valid fingers (" + std::to_string(anim_frame.angles.size()) + " solved)"];
+      continue;
     }
 
     const std::string line = json.str();
@@ -264,6 +308,7 @@ int main(int argc, char** argv) {
       sock = connectToTeleop(args.port);
       continue;
     }
+    ++sent_this_second;
 
     const auto now = std::chrono::steady_clock::now();
     if (args.print && now - last_print > std::chrono::milliseconds(250)) {
