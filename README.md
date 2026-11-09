@@ -2,7 +2,7 @@
 
 Drive an ARTUS Lite from a HaptX G1 glove in real time.
 
-For the full technical write-up, see **[DOCUMENTATION.md](DOCUMENTATION.md)**. It covers hardware and ports, how calibration and the coordinate conversion work, and every problem hit during setup with its fix.
+For the full technical write-up, see **[DOCUMENTATION_HapXGlove.md](DOCUMENTATION_HapXGlove.md)**. It covers hardware and ports, how calibration and the coordinate conversion work, and every problem hit during setup with its fix.
 
 ```
 HaptX G1 glove ──USB/Airpack──▶ haptx_sender.exe ──JSON lines, TCP 127.0.0.1:65433──▶ haptx_artus_teleop.py ──USB-C/RS485──▶ ARTUS Lite
