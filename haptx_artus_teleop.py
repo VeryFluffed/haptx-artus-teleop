@@ -18,9 +18,16 @@ Test order:
     python test_sender.py  +  this script without --fake   # socket pipe, no glove
     haptx_sender.exe       +  this script --calibrate      # the real thing
 
+No glove? --source camera tracks a bare hand on a webcam with MediaPipe instead
+(../GoogleMediaPipeControl/mp_hand_source.py). Same calibration, mapping and hand code.
+
 Two hand APIs, picked with --api (see docs/COMPATIBILITY.md):
     v1  ARTUS Lite firmware v9.x  -> legacy pip package ArtusAPI==1.3.10, run with .venv_artus_v1
     v2  ARTUS Lite firmware v10.x -> this repo's ArtusAPI_V2 (Modbus), run with the repo's .venv
+
+Contact feedback (optional, see ContactMonitor):
+    --contact    finger stalls short of its target -> touching something. Any ARTUS Lite.
+    --fingertip  fingertip force sensors. Needs --api v2 --robot artus_lite_plus.
 """
 
 import argparse
@@ -68,7 +75,11 @@ SIGN = {name: 1 for name in ARTUS_JOINTS}
 # driving a right ARTUS Lite: index toward middle moved the robot index outward).
 SIGN.update({f"{f}_spread": -1 for f in ("index", "middle", "ring", "pinky")})
 
-CALIB_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "haptx_calibration.json")
+HERE = os.path.dirname(os.path.abspath(__file__))
+CALIB_FILE = os.path.join(HERE, "haptx_calibration.json")
+# The camera measures different quantities from the glove, so it keeps its own calibration.
+CAMERA_CALIB_FILE = os.path.join(HERE, "camera_calibration.json")
+CAMERA_DIR = os.path.join(os.path.dirname(HERE), "GoogleMediaPipeControl")
 
 
 # ---------------------------------------------------------------------------
@@ -143,7 +154,7 @@ def beep(freq, ms):
         print("\a", end="", flush=True)
 
 
-def calibrate(source, seconds=12):
+def calibrate(source, calib_file, seconds=12):
     """Record the operator's range of motion: open hand, fist, spread, thumb circles."""
     print(f"Calibrating for {seconds}s: open flat, make a fist, spread wide, sweep the thumb.")
     beep(1000, 400)  # start
@@ -158,21 +169,21 @@ def calibrate(source, seconds=12):
         time.sleep(0.01)
     beep(1500, 700)  # done
     calib = {k: [lo[k], hi[k]] for k in lo}
-    with open(CALIB_FILE, "w") as fh:
+    with open(calib_file, "w") as fh:
         json.dump(calib, fh, indent=2)
-    print(f"Saved {CALIB_FILE}")
+    print(f"Saved {calib_file}")
     return calib
 
 
-def to_artus(pose, calib):
+def to_artus(pose, calib, source_map=HUMAN_SOURCE, sign=SIGN):
     """Human pose dict -> 16 clamped ARTUS joint targets (degrees)."""
     out = []
     for i, name in enumerate(ARTUS_JOINTS):
-        v = pose.get(HUMAN_SOURCE[name], 0.0) * SIGN[name]
-        lo, hi = calib.get(HUMAN_SOURCE[name], [ARTUS_MIN[i], ARTUS_MAX[i]])
+        v = pose.get(source_map[name], 0.0) * sign[name]
+        lo, hi = calib.get(source_map[name], [ARTUS_MIN[i], ARTUS_MAX[i]])
         if hi - lo < 2.0:  # joint barely moved during calibration -> use the hand's own range
             lo, hi = ARTUS_MIN[i], ARTUS_MAX[i]
-        elif SIGN[name] < 0:
+        elif sign[name] < 0:
             lo, hi = -hi, -lo
         t = (v - lo) / (hi - lo)
         t = min(max(t, 0.0), 1.0)
@@ -220,6 +231,30 @@ class HandV1:
         # velocity is filled from the hand's defaults when omitted
         self.hand.set_joint_angles({n: {"target_angle": a} for n, a in zip(ARTUS_JOINTS, targets)}, name=True)
 
+    def read_angles(self):
+        """Measured joint angles {name: deg} from the reply to the PREVIOUS call, then asks again.
+
+        v1's get_joint_angles() sends a request and reads 1 ms later, but its UART receive
+        is non-blocking and the reply usually isn't there yet. So request on one feedback
+        tick and collect on the next (one tick of latency). Uses v1 internals, which are
+        fixed at ArtusAPI==1.3.10.
+        """
+        comm = self.hand._communication_handler
+        frame = None
+        while True:  # drain, keep the newest complete frame
+            r = comm.receive_data()
+            if not r or r[1] is None:
+                break
+            frame = r
+        comm.send_data(self.hand._command_handler.get_states_command())
+        # the decoder fixes flex-joint signs in place and returns None on a bad frame
+        if frame is None or self.hand._robot_handler.get_joint_angles(frame) is None:
+            return None
+        return dict(zip(ARTUS_JOINTS, frame[1][:16]))
+
+    def read_fingertip(self):
+        return None  # the plain ARTUS Lite has no fingertip sensors
+
     def shutdown(self):
         self.hand.set_home_position()
         time.sleep(1.5)
@@ -232,7 +267,8 @@ class HandV2:
     def __init__(self, args):
         sys.path.insert(0, PROJECT_ROOT)  # use the repo's ArtusAPI, not an older pip-installed copy
         from ArtusAPI.artus_api_new import ArtusAPI_V2
-        self.hand = ArtusAPI_V2(robot_type="artus_lite", hand_type=args.hand,
+        # artus_lite_plus has the same 16 joints plus a 3-axis force sensor per fingertip
+        self.hand = ArtusAPI_V2(robot_type=args.robot, hand_type=args.hand,
                                 communication_method=args.comm,
                                 communication_channel_identifier=args.port,
                                 communication_frequency=args.rate,
@@ -252,10 +288,81 @@ class HandV2:
     def send(self, targets):
         self.hand.set_joint_angles({n: {"target_angle": a} for n, a in zip(ARTUS_JOINTS, targets)})
 
+    def read_angles(self):
+        """Measured joint angles {name: deg}, or None. One Modbus read."""
+        return self.hand.get_joint_angles() or None
+
+    def read_fingertip(self):
+        """{finger: {"x", "y", "z"}} from the fingertip sensors, or None if the hand has none."""
+        if not self.hand._robot_handler.robot.force_sensors:
+            return None
+        return self.hand.get_fingertip_forces() or None
+
     def shutdown(self):
         self.hand.set_joint_angles({n: {"target_angle": 0, "target_velocity": self.vel} for n in ARTUS_JOINTS})
         time.sleep(1.5)
         self.hand.sleep()
+
+
+# ---------------------------------------------------------------------------
+# 4. FEEL  -- which fingers are touching something
+# ---------------------------------------------------------------------------
+FINGER_FLEX_JOINTS = {
+    "thumb": ["thumb_flex", "thumb_d2", "thumb_d1"],
+    **{f: [f"{f}_flex", f"{f}_d2"] for f in ("index", "middle", "ring", "pinky")},
+}
+
+
+class ContactMonitor:
+    """Works out which fingers are in contact from the hand's own feedback.
+
+    Two signals; either one marks a finger as touching:
+      position   the finger's flex joints are well short of their target AND have stopped
+                 moving for a few reads. A finger that is merely still travelling keeps
+                 moving, so it isn't flagged. The only signal a plain ARTUS Lite has.
+      fingertip  force magnitude over a threshold (ARTUS Lite Plus, firmware v10).
+    The result is printed when it changes; it is also the hook for glove haptics later.
+    """
+
+    def __init__(self, lag_deg=12.0, still_deg=1.5, reads=3, force=1.0):
+        self.lag_deg, self.still_deg, self.reads, self.force = lag_deg, still_deg, reads, force
+        self.prev = None
+        self.stalled = dict.fromkeys(FINGER_FLEX_JOINTS, 0)
+        self.by_position = set()
+        self.touching = set()
+
+    def update(self, commanded, actual=None, fingertip=None):
+        if commanded and actual:
+            for f, joints in FINGER_FLEX_JOINTS.items():
+                lag = max(commanded[j] - actual[j] for j in joints)  # > 0: short of a closing target
+                moved = max(abs(actual[j] - self.prev[j]) for j in joints) if self.prev else math.inf
+                self.stalled[f] = self.stalled[f] + 1 if lag > self.lag_deg and moved < self.still_deg else 0
+            self.by_position = {f for f, n in self.stalled.items() if n >= self.reads}
+            self.prev = actual
+        # a missed position read keeps the last position result instead of clearing it
+        forces = {f: math.sqrt(v["x"] ** 2 + v["y"] ** 2 + v["z"] ** 2) for f, v in (fingertip or {}).items()}
+        touching = self.by_position | {f for f, n in forces.items() if n > self.force}
+        if touching != self.touching:
+            self.touching = touching
+            names = [f + (f" ({forces[f]:.2f})" if f in forces else "") for f in FINGER_FLEX_JOINTS if f in touching]
+            print("Contact:", ", ".join(names) if names else "none")
+        return touching
+
+
+def make_source(args):
+    """Returns (source, calibration file, human->ARTUS key map, sign map)."""
+    if args.source == "fake":
+        return FakeSource(), CALIB_FILE, HUMAN_SOURCE, SIGN
+    if args.source == "camera":
+        sys.path.insert(0, CAMERA_DIR)
+        try:
+            import mp_hand_source
+        except ImportError as e:
+            sys.exit(f"--source camera needs: pip install \"mediapipe>=0.10.31\" opencv-python ({e})")
+        source = mp_hand_source.CameraSource(hand=args.hand, camera=args.camera)
+        # the camera source already returns one angle per ARTUS joint, keyed by ARTUS name
+        return source, CAMERA_CALIB_FILE, {n: n for n in ARTUS_JOINTS}, mp_hand_source.SIGN
+    return HaptXSource(args.glove_port), CALIB_FILE, HUMAN_SOURCE, SIGN
 
 
 def main():
@@ -270,18 +377,37 @@ def main():
     ap.add_argument("--awake", action="store_true",
                     help="v1 only: skip wake_up because the hand is already awake from an earlier run")
     ap.add_argument("--rate", type=float, default=30.0, help="command rate in Hz")
-    ap.add_argument("--fake", action="store_true", help="use a fake glove for testing")
+    ap.add_argument("--robot", default="artus_lite", choices=["artus_lite", "artus_lite_plus"],
+                    help="v2 only: artus_lite_plus has fingertip force sensors")
+    ap.add_argument("--source", default="haptx", choices=["haptx", "camera", "fake"],
+                    help="haptx glove, webcam (MediaPipe), or a fake open/close motion")
+    ap.add_argument("--fake", action="store_true", help="same as --source fake")
+    ap.add_argument("--camera", type=int, default=None, help="--source camera: webcam index (default: first working)")
     ap.add_argument("--glove-port", type=int, default=65433, help="local TCP port the glove sender connects to")
     ap.add_argument("--calibrate", action="store_true")
     ap.add_argument("--duration", type=float, default=None,
                     help="stop cleanly (open hand, sleep) after this many seconds of streaming")
+    ap.add_argument("--contact", action="store_true",
+                    help="read joint angles back and report fingers that stall against an object")
+    ap.add_argument("--fingertip", action="store_true",
+                    help="read fingertip force sensors (needs --api v2 --robot artus_lite_plus)")
+    ap.add_argument("--force-threshold", type=float, default=1.0,
+                    help="--fingertip: force magnitude that counts as contact, in the sensor's units")
+    ap.add_argument("--feedback-rate", type=float, default=5.0,
+                    help="Hz for --contact/--fingertip reads; each read costs bus time on the command link")
     args = ap.parse_args()
+    if args.fake:
+        args.source = "fake"
+    if args.fingertip and (args.api != "v2" or args.robot != "artus_lite_plus"):
+        ap.error("--fingertip needs --api v2 --robot artus_lite_plus (the plain ARTUS Lite has no fingertip sensors)")
+    if args.api == "v1" and args.robot != "artus_lite":
+        ap.error("--robot only applies to --api v2")
 
-    source = FakeSource() if args.fake else HaptXSource(args.glove_port)
-    if args.calibrate or not os.path.exists(CALIB_FILE):
-        calib = {} if args.fake else calibrate(source)
+    source, calib_file, source_map, sign = make_source(args)
+    if args.calibrate or not os.path.exists(calib_file):
+        calib = {} if args.source == "fake" else calibrate(source, calib_file)
     else:
-        with open(CALIB_FILE) as fh:
+        with open(calib_file) as fh:
             calib = json.load(fh)
 
     hand = HandV1(args) if args.api == "v1" else HandV2(args)
@@ -289,6 +415,9 @@ def main():
     smooth = Smoother()
     period = 1.0 / args.rate
     pose = {}  # last known value of every human joint; the sender may skip a finger for a frame
+    monitor = ContactMonitor(force=args.force_threshold) if args.contact or args.fingertip else None
+    commanded = None
+    next_feedback = 0.0
     print("Streaming. Ctrl+C to stop.")
     beep(1200, 150)  # two short beeps: the robot hand now follows the glove
     beep(1200, 150)
@@ -299,9 +428,15 @@ def main():
             new = source.read()
             if new:
                 pose.update(new)
-                targets = smooth(to_artus(pose, calib))
+                targets = smooth(to_artus(pose, calib, source_map, sign))
                 if targets:
                     hand.send(targets)
+                    commanded = dict(zip(ARTUS_JOINTS, targets))
+            if monitor and t0 >= next_feedback:
+                next_feedback = t0 + 1.0 / args.feedback_rate
+                monitor.update(commanded,
+                               hand.read_angles() if args.contact else None,
+                               hand.read_fingertip() if args.fingertip else None)
             time.sleep(max(0.0, period - (time.time() - t0)))
     except KeyboardInterrupt:
         pass
@@ -309,6 +444,8 @@ def main():
         print("Opening hand and sleeping...")
         beep(500, 700)  # long low beep: session over, hand opening
         hand.shutdown()
+        if hasattr(source, "close"):
+            source.close()
 
 
 if __name__ == "__main__":

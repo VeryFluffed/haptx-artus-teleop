@@ -1,3 +1,4 @@
 haptx_sender/build/
 haptx_calibration.json
 __pycache__/
+camera_calibration.json

@@ -99,6 +99,27 @@ Run these from this folder. Every stage needs the ARTUS Lite powered and connect
 
 Stop with **Ctrl+C** in terminal A. The hand opens and goes to sleep.
 
+## Webcam instead of the glove
+
+`--source camera` tracks a bare hand on a webcam with Google MediaPipe ([`../GoogleMediaPipeControl/mp_hand_source.py`](../GoogleMediaPipeControl/mp_hand_source.py)). Everything after sensing (calibration, mapping, smoothing, v1/v2 hand code, clean shutdown) is the same as with the glove, so it works with the v9 hand. Install once into the hand's venv:
+
+```powershell
+.venv_artus_v1\Scripts\pip install "mediapipe>=0.10.31" opencv-python
+```
+
+```powershell
+python ..\GoogleMediaPipeControl\mp_hand_source.py                # camera only: print angles, no robot
+python haptx_artus_teleop.py --source camera --calibrate          # drive the hand
+```
+
+A mirrored preview window shows the tracked hand; press **q** or **Esc** in it to stop (same shutdown as Ctrl+C). Calibration goes to `camera_calibration.json`, separate from the glove's. Keep the whole hand in view with the palm toward the camera. If finger spread goes the wrong way, flip it in `SIGN` in `mp_hand_source.py`.
+
+## Contact feedback
+
+The plain ARTUS Lite has no fingertip force sensors, so `--contact` infers contact instead: a finger whose flex joints stop well short of their target, and stay still for a few reads, is touching something. `--fingertip` reads the 3-axis fingertip sensors on an ARTUS Lite Plus (firmware v10, `--api v2 --robot artus_lite_plus`). Changes print as `Contact: index, middle`. `ContactMonitor` is also where glove haptics would hook in once the Airpack works.
+
+The v1 path reads feedback through the legacy package's internals and has not been tested on the hand yet. Try it with `--fake --contact` first, holding an object in the hand's path.
+
 ## Command-line options
 
 `haptx_sender.exe`
@@ -121,7 +142,14 @@ Stop with **Ctrl+C** in terminal A. The hand opens and goes to sleep.
 | `--glove-port` | `65433` | TCP port the sender connects to |
 | `--calibrate` | off | Re-record the operator's range of motion |
 | `--duration` | none | Stop cleanly after this many seconds (default: run until Ctrl+C) |
-| `--fake` | off | Built-in fake glove, no socket |
+| `--source` | `haptx` | `haptx` glove, `camera` (webcam + MediaPipe), or `fake` |
+| `--fake` | off | Same as `--source fake`: built-in fake glove, no socket |
+| `--camera` | first working | `--source camera`: webcam index |
+| `--robot` | `artus_lite` | v2 only: `artus_lite_plus` for the hand with fingertip sensors |
+| `--contact` | off | Report fingers that stall against an object |
+| `--fingertip` | off | Read fingertip force sensors (v2, Lite Plus) |
+| `--force-threshold` | `1.0` | `--fingertip`: force magnitude that counts as contact |
+| `--feedback-rate` | `5` | Hz for `--contact` / `--fingertip` reads |
 
 ## Joint mapping
 
